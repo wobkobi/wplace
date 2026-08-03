@@ -1,8 +1,7 @@
 # wplace palette mapper
 
-I could not find a color remapper I liked, so I wrote one. It has two modes. One for pixel art. One for photos and painterly stuff. They use different logic. Play with both.
-
-You can cap how many different colors the output uses, like with black and white images only using black and white. You can also scale the image. Pixel and photo modes prefer different resamplers. You can change which one is used if you want to get technical.
+Redraws any image using only the 63 colours wplace gives you. Photos get dithered so they still
+look smooth, and pixel art stays crisp. I could not find a remapper I liked, so I wrote one.
 
 ## Install
 
@@ -10,151 +9,94 @@ You can cap how many different colors the output uses, like with black and white
 pip install -r requirements.txt
 ```
 
-## Quick start
+## Use
 
 ```bash
-# auto mode chooses pixel for small images, photo otherwise
+# dithering is decided for you: off for flat art, on for photos
 python palette_map.py input.png
 
-# write to a folder
-python palette_map.py input.png --outdir out/
+# force it either way
+python palette_map.py input.png --dither off
+python palette_map.py input.png --dither on
 
-# force a mode
-python palette_map.py input.png --mode pixel
-python palette_map.py input.png --mode photo
+# a whole folder, four at a time
+python palette_map.py path/to/folder/ --jobs 4
 ```
 
-Output is `<name>_wplace.png` unless you set `--outdir`.
+Saved beside the input as `<name>_wplace_new.png`, or into `--outdir`. Running it twice on a folder
+is safe, since it skips its own output.
 
-## Modes
+## Options
 
-### pixel
+- `SRC` - an image, or a folder of images. Required.
+- `--outdir PATH` - where to save. Defaults to beside the input.
+- `--dither {auto,on,off}` - dithering. Default `auto`.
+- `--limit [K]` - keep only the K most-used colours. Bare `--limit` picks K for you.
+- `--height H` - shrink so the image is at most H pixels tall.
+- `--resample {auto,nearest,bilinear,bicubic,lanczos}` - resize filter. Default `auto`.
+- `--jobs N` - how many files to work on at once. Folder mode only.
+- `--debug` - print an accuracy report.
 
-Fast global matching in OKLab and OKLCh with a few guards for lightness and neutrals. Good for sprites, icons, UI, and flat colors.
+## How it works
 
-### photo
+Short notes, since the reasoning lives in the code comments.
 
-Dithered remap with error diffusion in Lab-L. Has a tiny 2 color micro mix that helps gradients and skin. Good for photos, soft shading, and noisy sources.
+**Matching.** Colours are compared with CIEDE2000, a formula for how different two colours look to
+a person, because closest in raw RGB is not closest to the eye. Three guards on top: candidates are
+penalised for adding colour that was not there, two close shades are kept on separate entries so
+shading does not flatten, and that second move is itself capped, since left alone it will hand a
+grey a hue or turn a muted colour vivid to win on score.
 
-## Limit how many colors are used
+**Dithering.** Mixes two palette colours in a fine pattern so the eye blends them, passing each
+pixel's leftover difference to its neighbours. Picking the single nearest colour each time is not
+enough, because "nearest" barely looks at hue: a dark navy's closest match is a purple, so blues
+came back purple. A table therefore works out the best *pair* and ratio for every colour up front,
+and the mix is laid down on a fixed checkerboard so the ratio is right over any small patch.
 
-This caps the palette for the current image. Use this when you want a tighter look.
+**Dark areas.** The maths says a near-black pixel can be colourful even when no eye could tell, and
+the palette has nothing dark at those hues, so navy would come out black speckled with violet. Very
+dark pixels get their invisible colour faded out and resist much brighter entries. Separately, dark
+blues and greys pay a penalty for landing on purple.
+
+**Auto dither** turns on for photos, meaning lots of distinct colours with no small handful
+covering most of the image. A second test catches smooth gradients, which look like flat art by
+colour count but come out as hard bands: if neighbouring pixels differ by only a little across a
+decent share of the image, it dithers.
+
+**Speed.** The tables are built once per palette and cached on disk, so every pixel is a lookup.
+Dithering off is very quick on flat art, since each distinct colour is solved once; on a photo it
+is the slower option, because there are hundreds of thousands of distinct colours.
+
+## Using fewer colours
 
 ```bash
-# pick a good K automatically from the image
-python palette_map.py input.png --limit
-
-# hard cap to K colors
-python palette_map.py input.png --limit 8
+python palette_map.py input.png --limit        # pick a number for you
+python palette_map.py input.png --limit 8      # exactly 8 colours
 ```
 
-Tip: `--limit` works in both modes. The code picks the top colors the image actually uses, not just the first K in the palette.
-
-## Scaling
-
-You can resize by height. Width follows to keep the aspect.
-
-```bash
-# shrink so height <= 256
-python palette_map.py input.png --height 256
-```
-
-### Resampler
-
-```bash
-# auto picks nearest for pixel, lanczos for photo
-python palette_map.py input.png --resample auto
-
-# or set it yourself
-python palette_map.py input.png --resample nearest
-python palette_map.py input.png --resample bilinear
-python palette_map.py input.png --resample bicubic
-python palette_map.py input.png --resample lanczos
-```
-
-## Debug and color report
-
-Use `--debug` to see what the mapper is doing and a per color usage summary.
-
-```bash
-python palette_map.py input.png --debug
-```
-
-You will see the mode, palette size, a small stats table, and a list like:
-
-```text
-=== input.png ===
-Mode: pixel
-Wrote input_wplace.png | size=178x100 | palette_size=63
-Colours used:
-  #000000  Black: 9495
-  #3c3c3c  Dark Gray: 110
-  #787878  Gray: 38
-  #aaaaaa  Medium Gray: 20
-  #333941  Dark Slate: 5
-Total pixels: 9668
-total  197.5ms  (load=61.6ms, resize=2.8ms, mode=134.1ms, save=1.8ms)
-```
-
-## Performance
-
-- `--jobs` runs multiple input files in parallel.
-- `--workers` sets internal worker threads for heavy steps.
-
-Example:
-
-```bash
-python palette_map.py images/ --jobs 4 --workers 8
-```
+Colours are ranked by how much of the picture they cover, and dropped colours are reassigned to the
+nearest survivor. Automatic mode keeps the fewest that still cover `COVERAGE_TARGET` of the pixels,
+set in `palette_map/reduce.py`. A number you give is used as-is, within 2 and 63.
 
 ## Notes
 
-- Alpha is preserved. Only pixels with alpha > 0 are recolored.
-- Output is PNG.
-- The mapper will fall back to a simple nearest match if something fails.
-- Photo does take a while for bigger photos but it is worth it.
+- Transparency is kept. Only pixels that are at all visible get recoloured.
+- Output is always PNG.
+- Errors are raised rather than quietly saving a worse result. In folder mode the bad file is named
+  and the rest carry on.
+- `--debug` prints how far each pixel moved in colour. Go easy on those numbers for a dithered
+  image: dithering makes single pixels deliberately wrong so a small area averages out right, so
+  the score looks worse than the picture does.
+- Any figures quoted in the code comments come from my own set of screenshots, sprites and photos,
+  which is not included.
 
-### Why two modes
-
-Pixel art wants crisp edges and controlled lightness. Photos want smooth tone and less banding. The code uses different scoring for each, so try both and pick what looks right.
-
-### I refined this, so it is a bit opinionated
-
-Naming is simple. Defaults are safe. If you want to push it, tweak `palette_map/photo/dither.py` and `palette_map/pixel/run.py`. The comments point at the important knobs. I tested this with the files I am working on.
-
----
-
-## CLI arguments index
-
-All flags are optional unless noted.
-
-- `SRC` Path to an input image or a folder of images. Required.
-
-- `--outdir PATH` Directory to write outputs. Default is alongside the input file.
-
-- `--mode {auto,pixel,photo}` Mapping mode. Default `auto` (small images -> pixel, else photo).
-
-- `--height H` Resize so the output height is at most `H` pixels. Width scales to keep aspect. Omit to keep original size.
-
-- `--resample {auto,nearest,bilinear,bicubic,lanczos}` Filter for resizing. Default `auto` (`nearest` for pixel, `lanczos` for photo).
-
-- `--limit [K]` Limit the working palette for this image.
-
-  - Use `--limit` with no number to auto-pick a good K from the image.
-  - Use `--limit K` to hard-cap to K colors (minimum 2). Works in both modes.
-
-- `--jobs N` Number of input files to process in parallel. Default `2`.
-
-- `--workers N` Internal worker threads for heavy steps. Default is your CPU count.
-
-- `--debug` Print detailed mapping stats and a per-color usage report.
-
-Examples:
+## Tests
 
 ```bash
-python palette_map.py input.png --mode photo --limit 12 --height 512 --resample lanczos
-python palette_map.py images/ --jobs 4 --workers 8 --debug
+python -m pytest
 ```
+
+Use `python -m pytest` rather than plain `pytest`, or Python will not find the package.
 
 ## Future plans
 
