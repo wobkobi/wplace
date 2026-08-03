@@ -1,56 +1,50 @@
-# palette_map/__init__.py
 """
-palette_map package.
+Recolour images to the wplace palette.
 
-Purpose:
-  Utilities for remapping images to the wplace palette. See palette_map.py for CLI.
+Matching is CIEDE2000; dithering diffuses error in OKLab. See palette_map/metric.py for why
+those are two different spaces.
 
-Public API:
-  run_pixel     : pixel-art recolouring entry point.
-  dither_photo  : photo-mode recolouring with error-diffusion.
-  colour_convert: colour space transforms (rgb_to_lab, lab_to_lch, etc.).
-  core_types    : shared type aliases (U8Image, U8Mask, Lab, Lch, NameOf, PaletteItem).
-  palette_data  : palette definitions and build helpers.
-  colour_select : palette restriction helpers.
-  utils         : shared helpers (I/O, math, logging).
-  PALETTE       : optional raw palette constant if provided by palette_data.
+  from palette_map import Palette, map_image
+  palette = Palette.wplace()
+  out = map_image(rgb, alpha, palette, dither=True)
 
-Quick start:
-  from palette_map import run_pixel, dither_photo
-  from palette_map.colour_convert import rgb_to_lab, lab_to_lch
+The command line lives in palette_map.cli; palette_map.py at the repo root is a thin wrapper
+around it.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.5.3"
 
-# Re-export namespaces for convenience.
-from . import colour_convert
-from . import core_types
-from . import palette_data
-from . import colour_select
-from . import utils
-from . import pixel
-from . import photo
-
-# Optional data constant.
-try:
-    from .palette_data import PALETTE as PALETTE  # noqa: F401
-except Exception:
-    PALETTE = None  # type: ignore[assignment]
-
-# Mode entry points. ImportError should surface immediately if missing.
-from .pixel.run import run_pixel  # noqa: E402,F401
-from .photo.dither import dither_photo  # noqa: E402,F401
+from .colour import (
+    CIELab,
+    OKLab,
+    U8Image,
+    U8Mask,
+    oklab_to_oklch,
+    srgb_to_cielab,
+    srgb_to_oklab,
+)
+from .dither import map_dithered, map_flat, map_image
+from .metric import assign_distinct, build_lut, delta_e2000, nearest_indices
+from .palette import PALETTE, Palette
+from .reduce import limit_palette
 
 __all__ = [
     "__version__",
-    "colour_convert",
-    "core_types",
-    "palette_data",
-    "colour_select",
-    "utils",
-    "pixel",
-    "photo",
     "PALETTE",
-    "run_pixel",
-    "dither_photo",
+    "Palette",
+    "map_image",
+    "map_flat",
+    "map_dithered",
+    "limit_palette",
+    "delta_e2000",
+    "nearest_indices",
+    "assign_distinct",
+    "build_lut",
+    "srgb_to_oklab",
+    "srgb_to_cielab",
+    "oklab_to_oklch",
+    "U8Image",
+    "U8Mask",
+    "OKLab",
+    "CIELab",
 ]
