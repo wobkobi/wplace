@@ -6,12 +6,10 @@ Undithered is fully vectorised: each distinct source colour is matched once and 
 scattered back through the inverse index.
 
 Dithered is serpentine Floyd-Steinberg with the residual diffused in all three OKLab channels.
-Diffusing lightness alone (as the previous implementation did) discards the hue and chroma error
-entirely, which is what caused colour gradients to band.
+Diffusing lightness alone discards the hue and chroma error entirely, which bands gradients.
 
-The inner loop deliberately works on plain Python lists rather than numpy scalars. Indexing a
-numpy array element by element costs more than the arithmetic around it: the same loop measured
-5.9 us/px through numpy scalars against 2.5 us/px through lists.
+The inner loop works on plain Python lists rather than numpy scalars: indexing a numpy array
+element by element costs more than the arithmetic around it (5.9 us/px against 2.5).
 """
 
 from __future__ import annotations
@@ -35,8 +33,7 @@ _FS_KERNEL: Tuple[Tuple[int, int, float], ...] = (
 
 # 8x8 Bayer thresholds in (0,1), for rendering paired cells at their solved ratio. Ordered
 # thresholding is spatially memoryless: over any window the share of pixels below a ratio equals
-# the ratio, so the rendered average equals the solved mix by construction - which error-proximity
-# choice does not achieve in deep palette holes (see the paired branch in {@link map_dithered}).
+# the ratio, so the rendered average equals the solved mix by construction.
 _BAYER8: Tuple[Tuple[float, ...], ...] = tuple(
     tuple((v + 0.5) / 64.0 for v in row)
     for row in (
@@ -54,70 +51,38 @@ _BAYER8: Tuple[Tuple[float, ...], ...] = tuple(
 # Per-channel cap on diffused error, in OKLab*100 units. Without it a run of out-of-gamut pixels
 # compounds its own residual and smears a visible trail.
 #
-# It has to be loose enough for the palette's holes. Rendering a colour the palette cannot reach
-# needs the residual to swing about as far as the hole is deep, so that the choice flips to the
-# far entry and the two average out; capped tighter than that, the error saturates first and the
-# diffusion never gets there. Swept over six dithered images: mean blurred CIEDE2000 is 2.911 at
-# 6, 2.488 at 10, 2.319 at 12 and 2.268 at 16, and by that measure every image improves.
+# Loosening it improves blurred CIEDE2000 on every dithered image (2.911 at 6, 2.268 at 16), but
+# that is the wrong judge: the residual then wanders further before saturating, and in a near-black
+# region it lands on the only entries carrying the source's hue, all far lighter. T3nuxFX's dark
+# navy goes 28.9% purple entries at 6 to 43.8% at 12 - closer on average, visibly more purple.
+# Raise it only alongside a way to keep dark regions off the chromatic entries.
 #
-# It is still 6, because blurred error is the wrong judge here. Loosening it lets the residual
-# wander further before it saturates, and in a near-black region that wandering lands on the only
-# entries carrying the source's hue - all of which are far lighter than it. T3nuxFX's dark navy
-# goes from 28.9% purple entries at 6 to 43.8% at 12: the average is closer and it reads visibly
-# more purple. Per-pixel p99 does not catch it either (25.2 to 29.2), because the problem is which
-# colours are used rather than how far any one pixel is off.
-#
-# Raise it only alongside a way to keep dark regions off the chromatic entries. Nothing keyed on
-# the cell works, since the table is indexed after the error is added and by then a near-black
-# pixel no longer looks near-black.
-#
-# That last sentence is the general shape of this loop's limits, not a detail of near-blacks. Both
-# tables are indexed by the source PLUS the accumulated residual, so what a table decides for a
-# colour is not reliably what that colour gets. Measured over the XP grass: the residual carries
-# the lookup a mean 9.44 cells away, so of the 70% of pixels whose source sits in a cell the
-# solver paired correctly, only 46% still land there - the rest read whatever pair the drifted
-# cell happens to hold. It is why a solved mix can be right in the table and absent from the
-# image, and it is the same mechanism behind the near-black violet above, the sky's Indigo
-# speckle and aidan's mouth texture.
-#
-# Looking the blend up by the source instead does honour the table (the XP grass recovers its
-# goldenrod, 4.5% to 14.2% against the old build's 16.4%, and its hue error halves), but removing
-# the residual from that lookup costs far more elsewhere: KH3 goes 1.52 to 3.30 blurred CIEDE2000
-# and T3nuxFX 2.70 to 4.10, because the diffusion loses the feedback it needs in palette holes.
-# Any fix here has to keep that feedback, so it is a redesign rather than a switch.
+# Both tables are indexed by the source PLUS the accumulated residual, so what a table decides for
+# a colour is not reliably what that colour gets: over the XP grass the residual carries the lookup
+# a mean 9.44 cells away, and only 46% of correctly-paired pixels still land on their pair. Looking
+# the blend up by the source alone honours the table but strands the diffusion in palette holes
+# (KH3 1.52 > 3.30 blurred CIEDE2000), so any fix there is a redesign rather than a switch.
 #
 # {@link LUT_AB_LIMIT} must cover the sRGB gamut plus this, so the two move together.
 ERROR_CLAMP = 6.0
 
 # Dark-source handling, in OKLab*100 units. Two mechanisms, tuned together.
 #
-# CIELab and OKLab chroma do not shrink with lightness, so a near-black pixel can report a large
-# chroma it is far too dark to show: T3nuxFX's navy is L 3-8 with nominal chroma up to 49. The
-# palette has exactly one entry below L* 18 (Black), and the only entries carrying that hue are
-# vivid violets around L* 32, so matching that invisible chroma faithfully renders a near-black
-# region as Black plus loud violet speckle - and the region gets LOUDER as the source gets darker.
+# Chroma does not shrink with lightness, so a near-black pixel can report a chroma it is far too
+# dark to show: T3nuxFX's navy is L 3-8 with nominal chroma up to 49, while the only entries
+# carrying that hue are vivid violets around L* 32. Matching it faithfully renders the region as
+# Black plus loud violet speckle, and it gets louder as the source gets darker. Fixes keyed on the
+# looked-up cell all fail, because the table is indexed after diffusion error is added; both
+# mechanisms here key on the SOURCE pixel, which the loop reads before any error arrives.
 #
-# Every fix keyed on the looked-up cell fails, because the table is indexed after diffusion error
-# is added and by then a near-black source no longer looks near-black. Both mechanisms here key
-# on the SOURCE pixel instead, which the loop reads before any error arrives:
+# SOURCE_CHROMA_FADE_L scales the source's a,b toward zero below this lightness (square-root ramp,
+# so mid-darks keep most of their chroma), so the invisible-chroma demand is never generated at
+# all. DARK_SOURCE_L / DARK_ENTRY_LIFT / DARK_ENTRY_PENALTY then penalise entries far lighter than
+# a dark source at choice time, recovering the darkness the fade alone cannot - unbiased lightness
+# error still diffuses upward into the palette's dark gap.
 #
-# SOURCE_CHROMA_FADE_L: below this source lightness the source's a,b are scaled toward zero
-# (square-root ramp, so mid-dark colours keep most of their chroma) before diffusion begins. The
-# invisible-chroma demand is then never generated at all. Swept {10,15,20,25,32} x {linear,sqrt}
-# against a five-image regression gate: sqrt/32 cuts loud-violet entries in T3nuxFX's dark region
-# from 23.5% of pixels to 6.5% and halves them across the whole image, for +0.075 mean blurred
-# CIEDE2000 on the regression set. Linear at the same threshold overshoots (shadow +0.48).
-#
-# DARK_SOURCE_L / DARK_ENTRY_LIFT / DARK_ENTRY_PENALTY: at choice time, when the source is
-# darker than DARK_SOURCE_L, entries whose lightness exceeds source + DARK_ENTRY_LIFT pay a
-# penalty that grows toward black. This recovers the darkness the fade alone cannot (mean output
-# L* in the dark region 13.1 > 12.5 against a source of 5.9), because unbiased lightness error
-# still diffuses upward into the palette's dark gap.
-#
-# Combined they beat either alone: the fade quiets the violet, the penalty restores the level,
-# and on a synthetic navy-to-blue gradient the pair is SMOOTHER than the unmodified loop (max
-# 4px lightness step 4.42 vs 5.48) where each mechanism alone sharpened it. Exact palette
-# colours still map to themselves under both, so idempotence holds.
+# Together they beat either alone and are smoother than the unmodified loop on a navy-to-blue
+# gradient, where each alone sharpened it. Exact palette colours still map to themselves.
 SOURCE_CHROMA_FADE_L = 32.0
 DARK_SOURCE_L = 24.0
 DARK_ENTRY_LIFT = 12.0
@@ -128,9 +93,8 @@ def pack_rgb(rgb: np.ndarray) -> NDArray[np.int32]:
     """
     Fold RGB triples into one integer each, so they can be sorted as scalars.
 
-    np.unique with axis=0 takes a void-view lexsort over the rows, which on a multi-megapixel
-    image costs seconds. Packing to a single column and using the plain 1-D path is far cheaper
-    and gives identical groupings.
+    np.unique with axis=0 takes a void-view lexsort over the rows, which costs seconds on a
+    multi-megapixel image. The plain 1-D path gives identical groupings for far less.
 
     Args:
       rgb: uint8 array [...,3]
@@ -189,9 +153,8 @@ def map_flat(rgb: U8Image, alpha: U8Mask, palette: Palette) -> U8Image:
     """
     Map without dithering: each distinct colour takes one palette entry.
 
-    Colours are matched once each, so cost scales with the palette and the number of distinct
-    colours rather than with the pixel count. This is the pixel-art path, so it matches through
-    {@link assign_distinct} to avoid collapsing separate shading steps onto one entry.
+    Cost scales with the palette and the number of distinct colours, not the pixel count. This is
+    the pixel-art path, so it matches through {@link assign_distinct} to keep shading steps apart.
 
     Args:
       rgb: uint8 image [H,W,3]
@@ -233,8 +196,7 @@ def map_dithered(rgb: U8Image, alpha: U8Mask, palette: Palette) -> U8Image:
     source = srgb_to_oklab(rgb).astype(np.float64, copy=True)
 
     # Fade invisible chroma out of near-black sources before any error exists - see
-    # {@link SOURCE_CHROMA_FADE_L}. Applied to the source rather than at lookup time, because
-    # after error accumulates a near-black pixel no longer looks near-black to the table.
+    # {@link SOURCE_CHROMA_FADE_L}.
     fade = np.sqrt(np.clip(source[..., 0] / SOURCE_CHROMA_FADE_L, 0.0, 1.0))
     source[..., 1] *= fade
     source[..., 2] *= fade
@@ -287,9 +249,8 @@ def map_dithered(rgb: U8Image, alpha: U8Mask, palette: Palette) -> U8Image:
             cell = (i * LUT_SIZE + j) * LUT_SIZE + k
             packed = pairs[cell]
 
-            # Sources darker than DARK_SOURCE_L resist entries far lighter than themselves.
-            # Keyed on the source's own lightness, not the error-adjusted one - that is the
-            # whole trick; see the dark-source comment at the top of the module.
+            # Sources darker than DARK_SOURCE_L resist entries far lighter than themselves. Keyed
+            # on the source's own lightness, not the error-adjusted one - that is the whole trick.
             dark_u = 0.0
             source_l = pixel[0]
             if source_l < DARK_SOURCE_L:
@@ -298,9 +259,8 @@ def map_dithered(rgb: U8Image, alpha: U8Mask, palette: Palette) -> U8Image:
             if packed < 0:
                 choice = lut[cell]
                 if dark_u > 0.0 and pal_light[choice] > source_l + DARK_ENTRY_LIFT:
-                    # The table's pick is too light for this dark source: re-search all
-                    # entries with the lightness penalty in force. Rare (dark pixels whose
-                    # nearest entry is far lighter), so the full scan stays off the hot path.
+                    # The table's pick is too light for this dark source: re-search every entry
+                    # with the lightness penalty in force. Rare, so the scan stays off the hot path.
                     best_distance = 1e18
                     for entry in range(entry_count):
                         candidate = pal_oklab[entry]
@@ -317,15 +277,12 @@ def map_dithered(rgb: U8Image, alpha: U8Mask, palette: Palette) -> U8Image:
                             best_distance = distance
                             choice = entry
             else:
-                # This cell is better served by mixing two entries than by any single one. The
-                # solved mixing ratio is stored with the pair, and an ordered Bayer threshold
-                # renders it directly: over any window the share of picks equals the ratio, so
-                # the local average hits the solved mix by construction. Choosing by error
-                # proximity instead sounds equivalent but is not - in deep palette holes
-                # {@link ERROR_CLAMP} truncates the correction before it can pull the mix far
-                # enough, and the average lands several L* too light (T3nuxFX's navy +4.6,
-                # aidan's shadows +4.9; both within +0.7 rendered this way). The residual is
-                # still diffused, which neighbouring unpaired cells rely on.
+                # This cell is better served by mixing two entries than by any single one. An
+                # ordered Bayer threshold renders the solved ratio directly, so the local average
+                # hits it by construction. Choosing by error proximity instead sounds equivalent
+                # but is not: in deep holes {@link ERROR_CLAMP} truncates the correction before it
+                # can pull the mix far enough and the average lands several L* too light. The
+                # residual is still diffused, which neighbouring unpaired cells rely on.
                 first = (packed >> 8) & 0xFF
                 second = packed & 0xFF
                 near, far = pal_oklab[first], pal_oklab[second]
@@ -339,8 +296,8 @@ def map_dithered(rgb: U8Image, alpha: U8Mask, palette: Palette) -> U8Image:
                     + (green_red - far[1]) ** 2
                     + (blue_yellow - far[2]) ** 2
                 )
-                # An exact hit on either entry snaps to it, so palette-colour input stays a
-                # no-op whatever the threshold says (idempotence).
+                # An exact hit snaps, so palette-colour input stays a no-op whatever the
+                # threshold says.
                 if to_first <= 1e-9:
                     choice = first
                 elif to_second <= 1e-9:

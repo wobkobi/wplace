@@ -2,15 +2,12 @@
 """
 Colour space conversions.
 
-Two spaces are in play and they do different jobs:
+OKLab is what the dither loop works in: error diffusion relies on a spatial mix of palette colours
+averaging out to the target, so it needs a space that behaves linearly under blending. CIELab
+exists only to feed CIEDE2000, which is what picks the nearest palette colour.
 
-  OKLab  - the space the dither loop works in. Error diffusion adds a residual vector and relies
-           on a spatial mix of palette colours averaging out to the target, so it needs a space
-           that behaves linearly under blending. OKLab is built for that.
-  CIELab - exists only to feed CIEDE2000, which is what picks the nearest palette colour.
-
-OKLab values are scaled by 100 throughout, so L reads on a 0..100 scale like CIELab rather than
-0..1. Every OKLab function here returns and expects that scaling.
+OKLab values are scaled by 100 throughout, so L reads 0..100 like CIELab. Every OKLab function
+here expects and returns that scaling.
 """
 
 from __future__ import annotations

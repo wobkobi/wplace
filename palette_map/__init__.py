@@ -12,7 +12,7 @@ The command line lives in palette_map.cli; palette_map.py at the repo root is a 
 around it.
 """
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 from .colour import (
     CIELab,
