@@ -106,15 +106,11 @@ def test_flat_path_keeps_almost_all_greys_neutral(palette):
     """
     Pin how many greys the flat path tints, since distinctness can undo the chroma restraint.
 
-    A 256-level ramp at equal weight is the worst contention this palette can meet: 256 sources
-    against 6 neutral entries, so distinctness pushes the losers onto whatever sits nearest, and
-    a few of those are tinted. Dark Slate is one of them at chroma 5.8, and that landing is
-    wanted - it is the same move ana's #2f2f2f needs to stay off Dark Gray.
-
-    Separating the near-neutral entries from the genuinely tinted ones (Slate, Dark Tan and Tan,
-    chroma 14 to 18) would need a third tuned constant in the matcher, so it is not done. This
-    bounds the damage instead: real images do not stack 256 greys at equal weight, and none in
-    the sample corpus trips it.
+    A 256-level ramp at equal weight is the worst contention this palette can meet - 256 sources
+    against 6 neutral entries - so the losers land on whatever sits nearest and a few of those are
+    tinted. Dark Slate at chroma 5.8 is a wanted landing; separating it from the genuinely tinted
+    entries would need a third tuned constant, so this bounds the damage instead. Real images do
+    not stack 256 greys at equal weight.
     """
     greys = np.repeat(np.arange(256, dtype=np.uint8)[:, None], 3, axis=1)
     chosen = assign_distinct(srgb_to_cielab(greys), palette, np.full(256, 1024))

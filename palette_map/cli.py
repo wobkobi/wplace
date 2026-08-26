@@ -2,9 +2,8 @@
 """
 Command line interface.
 
-Output is written as <name>_wplace_new.png rather than <name>_wplace.png so the committed
-_wplace.png results from the previous implementation survive as a comparison baseline. Once the
-comparison is done, drop the "_new" from OUTPUT_SUFFIX and from SKIP_STEMS.
+Output is <name>_wplace_new.png so the committed _wplace.png files survive as a comparison
+baseline. Once that comparison is done, drop the "_new" from OUTPUT_SUFFIX and SKIP_STEMS.
 """
 
 from __future__ import annotations
@@ -44,26 +43,15 @@ FLAT_UNIQUE_LIMIT = 512
 FLAT_TOP_COLOURS = 16
 FLAT_TOP_SHARE = 0.80
 
-# A smooth gradient defeats the colour-count test: a linear 0..255 ramp has 256 distinct colours
-# by construction, so it reads as flat art and comes back as hard bands, on exactly the content
-# error diffusion helps most.
+# A smooth gradient defeats the colour-count test: a linear 0..255 ramp has 256 distinct colours by
+# construction, so it reads as flat art and comes back as hard bands.
 #
-# What separates the two is the size of a typical step, not how often the image steps. A gradient
-# is quantised, so where neighbouring pixels differ at all they differ by about one level; flat
-# art jumps between fills. Measured as the median absolute channel difference over horizontally
-# adjacent visible pairs that are not identical:
-#
-#   gradients and photos   grey ramp 1, sky 1, skin 1, KH3 6, WindowsXP 2, aidan 2
-#   flat art               ramp steps 28, patch grid 41, outlines 88, sprites ~101,
-#                          hand-dithered Bayer 167, gamut corners 254
-#
-# The share test guards the other side: patch charts also step by small amounts where their
-# patches happen to be near-neighbours, but they do it over a tiny fraction of the image
-# (near-duplicates 2.0%, patch chart 1.6%) rather than nearly everywhere (grey ramp 24.9%).
-# Both are thresholds against per-image statistics, so what matters is the gap they sit in rather
-# than their precision. The share must stay above the Sea-of-Thieves logo at 17.8%, which is flat
-# art, and at or below the grey ramp's 24.9%; the step must stay at or above the photos, which
-# reach 6, and below the ramp-steps fixture at 28. Both are set to the middle of their gap.
+# What separates the two is step size, not step frequency. A gradient is quantised, so adjacent
+# differing pixels differ by about one level (photos and gradients measure 1-6); flat art jumps
+# between fills (ramp steps 28, outlines 88, sprites ~101). The share test guards the other side:
+# patch charts also step by small amounts, but over ~2% of the image against a grey ramp's 25%.
+# Both sit in a gap, so what matters is the gap rather than their precision, and both are set to
+# the middle of theirs.
 GRADIENT_SHARE = 0.21
 GRADIENT_STEP = 17.0
 
@@ -203,8 +191,8 @@ def accuracy_report(
     """
     Measure how far the mapped image drifted from its source.
 
-    Reports CIE76 alongside CIEDE2000 because the previous implementation printed a plain
-    Euclidean CIELab distance, so the CIE76 column is what compares against the older outputs.
+    CIE76 is reported alongside CIEDE2000 because it is the column that compares against the
+    committed _wplace.png baseline.
 
     Args:
       source_rgb: uint8 image [H,W,3] before mapping
@@ -391,8 +379,8 @@ def _run_captured(
     """
     Run one image with its output buffered, so parallel jobs do not interleave their lines.
 
-    A failure is reported with its traceback and does not stop the batch, but it is never
-    silently replaced with a lower-quality result.
+    A failure is reported with its traceback and does not stop the batch, but it is never silently
+    replaced with a lower-quality result.
 
     Args:
       src_path: image to process
@@ -444,11 +432,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     started = time.perf_counter()
     failures = 0
-    # Threads rather than processes, though the dither loop is pure Python and holds the GIL for
-    # its whole run. Measured on a batch of four: dithered work gains nothing from threads (1.01x,
-    # not a loss) while flat work gains 2.91x, since map_flat is numpy and releases the GIL. Most
-    # batches here are flat, and processes would add spawn and re-import cost to every one of them
-    # to speed up only the dithered case.
+    # Threads rather than processes: dithered work gains nothing from them (pure Python, holds the
+    # GIL) but flat work gains 2.91x, since map_flat is numpy and releases it. Most batches are
+    # flat, and processes would add spawn and re-import cost to every one of them.
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         for output, ok in pool.map(lambda p: _run_captured(p, palette, args), files):
             print(output, end="", flush=True)

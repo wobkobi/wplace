@@ -2,25 +2,13 @@
 """
 Colour matching: CIEDE2000 and the lookup table built from it.
 
-CIEDE2000 was chosen over Euclidean OKLab on measurement across the sample corpus: on flat pixel
-art it roughly halves mean hue error, and on dithered photos the two are near-tied. It also keeps
-pure greys grey unaided, because its S_C term already penalises chroma differences between
-near-neutral pairs.
+CIEDE2000 beats Euclidean OKLab on the sample corpus - it roughly halves mean hue error on flat
+pixel art and keeps pure greys grey unaided. The correction terms below sit on top of it, each
+swept against the corpus rather than picked by eye. kL stays at the standard 1: lowering it fixes
+highlights that drop to a darker entry, but lets a chromatic candidate beat the muted one a
+desaturated region needs.
 
-Corrections sit on top of it, each swept against the sample images rather than picked by eye.
-{@link CHROMA_RESTRAINT} stops muted colours coming back over-saturated.
-{@link DISTINCTNESS_FRACTION} stops separate shading steps collapsing onto one entry, and
-{@link NEUTRAL_MOVE_CEILING} stops that move putting a hue into input that has none.
-{@link BLEND_GAIN} decides when the dithered path should mix two entries rather than repeat one,
-which is what keeps a colour's hue when the palette has nothing of that hue at that lightness.
-
-The metric's kL factor stays at the standard 1. Lowering it weights lightness more, which fixes
-highlights that drop to a darker entry, but it also lets a chromatic candidate with good lightness
-beat the muted one a desaturated region needs. A joint sweep of kL against CHROMA_RESTRAINT found
-no pair that satisfies both, so neither is traded for the other.
-
-The metric is expensive, which does not matter: it runs only when building the lookup table, and
-that table is cached to disk. Every per-pixel lookup afterwards is an array index.
+Cost does not matter - the metric runs only when building the table, which is cached to disk.
 """
 
 from __future__ import annotations
@@ -39,266 +27,148 @@ from .colour import oklab_to_cielab
 # These take CIELab rows but coerce internally, so any float width is fine.
 LabLike = NDArray[np.floating]
 
-# Penalty per unit of CIELab chroma that a candidate adds beyond the source's own chroma.
+# Penalty per unit of CIELab chroma a candidate adds beyond the source's own chroma. Zero unless
+# the candidate is *more* chromatic, so nothing already at the right saturation is affected.
 #
-# CIEDE2000 alone will trade saturation for a better lightness match. Across a large flat
-# near-neutral region that reads as the colour visibly gaining saturation: a #495c6b armour panel
-# (CIELab chroma 13) matched Dark Blue at chroma 45, more than three times the original. The term
-# is zero unless a candidate is *more* chromatic than the source, so nothing already at the right
-# saturation is affected.
-#
-# Swept over the 272,955 distinct colours in the sample corpus. 0.04 is where that armour flips
-# back, and per distinct colour the overshoot is already near zero by 0.05.
-#
-# Weighted by area rather than per distinct colour it is not, because the colours covering the
-# most pixels are the ones that overshoot hardest. On the pixel test suite, area-weighted chroma
-# overshoot is +3.58 at 0.05 and -0.88 at 0.09; on the sprites it falls +0.61 to +0.29. The cost
-# is +0.18 mean CIEDE2000 on the suite and +0.02 on the sprites, and mean colours kept per sprite
-# goes up rather than down (15.74 to 15.84).
-#
-# Every value in [0.086227, 0.091835] produces byte-identical output across the whole corpus, so
-# there is no third decimal to find - the edges are one 42px region of winston and one 117px
-# region of baptiste, not a property of the palette. 0.089 is the centre of that window, which is
-# the most a value here can be justified. Do not raise it past ~0.13: at 0.14 ana's #2f2f2f falls
-# off Dark Slate onto Dark Gray, which is the shading collapse this palette is worst at.
-#
-# Chroma is measured in CIELab on both sides, the same space the metric runs in, so the two are
-# on one scale and no conversion is needed.
+# CIEDE2000 alone trades saturation for a better lightness match, which over a large flat region
+# reads as the colour gaining saturation: a #495c6b armour panel (chroma 13) matched Dark Blue at
+# chroma 45. Swept area-weighted over the sample corpus, since the colours covering the most pixels
+# overshoot hardest. Every value in [0.086, 0.092] is byte-identical across the corpus, so 0.089 is
+# the centre of that window. Do not raise past ~0.13 - at 0.14 ana's #2f2f2f falls off Dark Slate
+# onto Dark Gray, the shading collapse this palette is worst at.
 CHROMA_RESTRAINT = 0.089
 
 if TYPE_CHECKING:  # avoids a circular import at runtime
     from .palette import Palette
 
-# Lookup table geometry. The grid spans OKLab, because that is the space the dither loop
-# accumulates error in, so lookups need no conversion in the hot path.
-#
-# A lookup rounds to the nearest cell centre, so the table only approximates the exact match: at
-# 64 cells per axis it picks a different entry than exact matching for 6.99% of random sRGB
-# colours, a mean 0.59 CIEDE2000 worse where they differ. 128 halves both (3.44%, 0.28) but costs
-# 36s to build against 0.5s, and --limit builds a fresh table per subset because a subset table
-# cannot be translated from its parent's - dropping entries moves 20-30% of cells to a winner the
-# parent's table cannot predict. The finer grid measured no visible difference on the sample
-# photos, so it is not worth making every --limit run pay for it.
+# Lookup table geometry, spanning OKLab because that is the space the dither loop accumulates error
+# in, so lookups need no conversion in the hot path. A lookup rounds to the nearest cell centre, so
+# at 64 cells per axis it picks a different entry than exact matching for 7% of random sRGB colours
+# (mean 0.59 CIEDE2000 worse). 128 halves both but costs 36s to build against 0.5s for no visible
+# difference on the sample photos, and every --limit run would pay it: a subset table cannot be
+# translated from its parent's, since dropping entries moves 20-30% of cells to a new winner.
 LUT_BITS = 6
 LUT_SIZE = 1 << LUT_BITS  # 64 cells per axis
 LUT_L_MAX = 100.0
-# The sRGB gamut reaches a in [-23.3, 27.6] and b in [-31.0, 19.8], measured over 300k random
-# colours. The limit must also cover a diffused value pushed past the gamut, which ERROR_CLAMP
-# bounds at 6 per channel, so the worst excursion is 31.0 + 6 = 37.0. 38 covers it with a little
-# margin; every unit above that is grid resolution spent on space no colour can occupy. Anything
-# beyond clamps to the edge cell.
-#
-# This tracks ERROR_CLAMP: raising that without raising this would clip the residual at the
-# table's edge and quietly undo it.
+# The sRGB gamut reaches |a| 27.6 and |b| 31.0, and a diffused value can push ERROR_CLAMP (6) past
+# that, so the worst excursion is 37. Anything beyond clamps to the edge cell. Tracks ERROR_CLAMP -
+# raising that without raising this clips the residual at the table's edge and quietly undoes it.
 LUT_AB_LIMIT = 38.0
 
 # How much of the gap between two source colours may be spent keeping them on separate entries.
 #
-# Nearest-match alone collapses shading steps: across the sample sprites it kept 14.5 colours per
-# image against the previous implementation's 15.6. The allowance is a fraction of how far apart
-# the two *sources* are, rather than a fixed amount, because the two failure modes pull opposite
-# ways. Ana's #4a4749 and #2f2f2f are 8.5 apart and clearly separate tones, so flattening them
-# into one grey loses real shading; juno's #fde6d3 and #fff7e7 are nearly the same cream, so
-# forcing them apart would invent a difference that is not in the source. Scaling by the source
-# gap handles both from one rule.
+# Nearest-match alone collapses shading steps. The allowance scales with how far apart the two
+# *sources* are rather than being flat, because the failure modes pull opposite ways: ana's #4a4749
+# and #2f2f2f are separate tones worth keeping apart, while juno's #fde6d3 and #fff7e7 are the same
+# cream and forcing them apart would invent a difference the source does not have.
 #
-# A flat allowance tuned for the same Ana case keeps fewer colours at a slightly worse mean,
-# which is what motivated scaling it by the gap instead.
-#
-# There is no optimum to find: swept from 0.20 to 0.50 this is a straight trade, more colours kept
-# for more error, with no knee anywhere (0.20 keeps 12.60 at 5.198 mean CIEDE2000, 0.30 keeps
-# 12.94 at 5.222, 0.50 keeps 13.57 at 5.280). 0.30 is a middle, not a measured best, and moving it
-# is a judgement about which of the two matters more. Ana's #2f2f2f holds Dark Slate all the way
-# down to 0.05, so that case no longer bounds this from below.
-#
-# Only the undithered path uses this. Error diffusion already spreads colours across the palette,
-# so applying it there would fight the diffusion rather than help it.
-#
-# Since colliders are served cheapest-first rather than largest-first (see assign_distinct), a
-# cheap mover can take the last free entry and leave an expensive one sharing, so this trades
-# slightly further toward accuracy than it used to at the same value. The ramp-steps fixture is
-# the visible edge of that: it keeps 24 of its 32 steps here and needs 0.45 to keep 25, which
-# costs the sample corpus 0.05 mean CIEDE2000 for 0.4 more colours per image. 0.30 is kept
-# because the corpus gains on both axes at this value and only the synthetic fixture does not.
+# Swept 0.20-0.50 - a straight trade of colours kept against error, no knee anywhere, so 0.30 is a
+# middle rather than a measured best. Undithered path only; error diffusion already spreads colours
+# across the palette, so applying it there would fight the diffusion.
 DISTINCTNESS_FRACTION = 0.30
 
 # Where the distinctness move is not allowed to send a neutral source.
 #
-# The move above is chosen on cost alone, which lets it undo {@link CHROMA_RESTRAINT}: leaving the
+# The move is chosen on cost alone, which lets it undo {@link CHROMA_RESTRAINT} - leaving the
 # neutral axis is a qualitatively different move from sliding along it, and cost does not say so.
-# A 256-level grey ramp is the worst case - 256 sources contesting six neutral entries - and the
-# losers land on Slate, Dark Tan and Tan, putting a visible blue or tan band through input that
-# has no hue in it at all.
+# A 256-level grey ramp is the worst case: its losers land on Slate, Dark Tan and Tan, banding blue
+# and tan through input with no hue in it. NEUTRAL_SOURCE_CHROMA gates which sources this binds;
+# applying it to every source costs four times as much detail, since chromatic sources do have a
+# hue and moving along it is what distinctness is for.
 #
-# NEUTRAL_SOURCE_CHROMA is what counts as having no hue to preserve, so the gate binds only those
-# sources. Applying it to every source instead costs four times as much detail for the same fix
-# (12.43 colours kept per image against 13.03, from an ungated 13.11), because chromatic sources
-# do have a hue and moving along it is exactly what distinctness is for. The ramp is fixed at
-# every value swept from 1 to 8, since its greys sit at chroma 0, so the only thing this trades
-# is how much else gets caught: 2.0 keeps 13.03 colours per image against 12.83 at 6.0, while
-# still covering a tint too faint to read as a hue.
-#
-# NEUTRAL_MOVE_CEILING is a threshold against palette chroma, which is discrete, so every value
-# between two entries behaves identically. The entries either side are Dark Slate at 5.8, which
-# ana's #2f2f2f must still reach to keep her dark tones apart, and Slate Blue at 13.1, which the
-# ramp's greys must not. 9.5 is the centre of that window; nothing in (5.8, 13.1) differs.
+# The ceiling is a threshold against discrete palette chroma, so only the window matters: above
+# Dark Slate at 5.8 (ana's #2f2f2f must reach it) and below Slate Blue at 13.1 (the ramp must not).
 NEUTRAL_SOURCE_CHROMA = 2.0
 NEUTRAL_MOVE_CEILING = 9.5
 
 # The same leak one step out from neutral. A muted source is not hueless, so the gate above lets it
-# move, and cost alone will happily send it somewhere far more saturated - CIEDE2000 rates the
-# vivid entry as *closer*, which is what {@link CHROMA_RESTRAINT} exists to argue with, and the
-# move re-opens the hole the restraint closed. Ashe's `#495c6b` at chroma 11.4 wants Dark Slate at
-# 5.8, loses it to a darker grey, and lands on Dark Blue at 48.6: the metric calls that an
-# improvement (12.3 to 10.8) while a muted grey-blue turns vivid blue on screen.
-#
-# So a move may add chroma, but not without limit. This binds where the restraint alone cannot,
-# because the restraint scores the first choice and the move happens afterwards.
+# move, and cost alone sends it somewhere far more saturated - ashe's #495c6b at chroma 11.4 loses
+# Dark Slate and lands on Dark Blue at 48.6, which the metric scores as an improvement while a
+# muted grey-blue turns vivid on screen. Binds where {@link CHROMA_RESTRAINT} cannot, since that
+# scores the first choice and the move happens afterwards.
 MOVE_CHROMA_HEADROOM = 16.0
 
 # How much better a two-entry blend must be than the best single entry before the dither loop is
 # restricted to that blend. See {@link build_pair_lut}.
 #
-# Error diffusion picks the nearest entry to a running error, and nothing in that says which
-# entry has the right hue. Where the palette has no colour of the right hue at the right
-# lightness, "nearest" is a compromise on hue that is close enough to keep the residual small, so
-# the diffusion settles on it instead of alternating between two entries that would average to
-# the target. KH3's dark navy #0f2650 is the case: Dark Slate Blue scores 14.22 and wins, while a
-# Black and Dark Blue blend sits 0.86 away and is the right hue.
+# Diffusion picks the entry nearest a running error, which says nothing about hue. Where the
+# palette has no colour of the right hue at that lightness it settles on a close-enough compromise
+# instead of alternating between two entries that average to the target - KH3's navy #0f2650 takes
+# Dark Slate Blue at 14.22 over a Black/Dark Blue blend 0.86 away with the right hue. What solving
+# the blend up front buys is accuracy, not hue.
 #
-# Solving the blend up front and letting diffusion choose only within it fixes that. Measured on
-# the KH3 tower, against no pairing: purple entries in blue regions 21.1% > 10.5%, hue drift
-# +4.7 > +2.1 degrees, and blurred CIEDE2000 2.34 > 2.01. Every dithered sample image improves.
-# Swept from 0 to 3 over six dithered sample images. Mean blurred CIEDE2000 bottoms out at 0.15
-# (2.226) and is flat either side - 0.05 gives 2.231, 0.25 gives 2.228, and only past 0.4 does it
-# climb. There is no cost in speckle anywhere in that range: per-pixel p99 and the share of
-# isolated single pixels are unchanged. Below 0.05 nearly every cell pairs, which gives the
-# diffusion no room to reach a third entry.
-#
-# What this buys is accuracy, not hue. Pairing leaves the share of purple entries in KH3's blue
-# regions where it was; an earlier version appeared to cut it, but that was the blends greying
-# the region out rather than correcting it, and it went away once BLEND_CHROMA_KEEP stopped the
-# desaturation.
+# Swept 0-3 over six dithered images: flat around the minimum, and no cost in speckle anywhere in
+# that range. Below 0.05 nearly every cell pairs, leaving no room to reach a third entry.
 BLEND_GAIN = 0.15
 # Entries considered as blend partners, by cost. All pairs among them are solved, so this is
-# quadratic: 6 gives 15 pairs per cell.
-#
-# It has to reach past the entries that merely score well. The pair that renders a dark navy is
-# Black and Dark Blue, but for #0f2650 Black ranks 4th and for #153365 it ranks 5th - both
-# outside a top-4 window - so at 4 that pair was never even scored and the cell fell back to the
-# single Dark Slate Blue, which is why dark blues came back purple. Widening it to 6 puts purple
-# entries in KH3's blue regions at 8.8% against 17.6%, and blue entries at 70.1% against 61.7%.
-# Past 6 it stops helping and starts costing: 8 reaches for partners far enough away that blurred
-# CIEDE2000 climbs from 1.72 to 1.94.
+# quadratic: 6 gives 15 pairs per cell. It has to reach past the entries that merely score well -
+# Black ranks 4th or 5th for the dark navies it renders, so at 4 that pair was never scored and
+# they came back purple. Past 6 partners get far enough away that blurred CIEDE2000 climbs.
 BLEND_TOPK = 6
 
 # Penalty per unit of CIELab chroma a blend gives up against the cell it is standing in for.
 #
-# A blend of two entries is a straight line between them, and a chord between two hues passes
-# inside the chroma circle, so any pair is less saturated than what three entries could reach.
-# Ranking pairs on CIEDE2000 alone walks straight into that, because the metric under-weights
-# chroma next to lightness: on KH3's blue regions the chosen pairs came out 3.90 chroma flat
-# against the source, turning blues grey, while the same image without pairing sat at 0.34.
-#
-# Scoring the shortfall directly fixes it, and costs nothing elsewhere - blurred CIEDE2000 is
-# 1.66 with this against 1.80 without, so preserving chroma also lands closer overall. Swept on
-# KH3: 0.25 recovers most of it (-1.03), 0.5 gets to -0.72, and past 1.0 it flattens while the
-# pairs drift toward more saturated partners than the cell wants.
-#
-# Only a shortfall is penalised. A blend that overshoots is already handled by
-# {@link CHROMA_RESTRAINT}, which is in the cost this is added to.
+# A blend is a chord between two hues, so it passes inside the chroma circle and any pair is less
+# saturated than three entries could reach. Ranking on CIEDE2000 alone walks into that, because the
+# metric under-weights chroma next to lightness: KH3's blues came out 3.90 chroma flat, turning
+# grey. Scoring the shortfall costs nothing elsewhere - preserving chroma also lands closer
+# overall. Only a shortfall is penalised; overshoot is already {@link CHROMA_RESTRAINT}'s job.
 BLEND_CHROMA_KEEP = 0.5
 
 # Most CIELab chroma either half of a pair may carry beyond the cell it stands in for.
 #
-# Scoring the blend's chroma is not enough, because a mix hides what it is made of. To reach a
-# dark navy's chroma the solver would pair Black with Indigo, which is chroma 96 against the
-# cell's 34: the average comes out right and the texture is a loud violet speckled through a
-# region that should read as a smooth blue gradient. This is the same rule as
+# Scoring the blend is not enough, because a mix hides what it is made of: to reach a dark navy's
+# chroma the solver pairs Black with Indigo at chroma 96 against the cell's 34, and the average
+# comes out right while the texture is loud violet speckle. Same rule as
 # {@link CHROMA_RESTRAINT}, applied to what the pair is built from rather than where it lands.
-#
-# Swept on KH3: rejecting partners more than 30 over the cell drops loud violet entries in the
-# worst region from 10.5% to 7.1% and improves blurred CIEDE2000 at the same time (1.71 to 1.66),
-# since a pair that overshoots chroma that far was not a good answer either. Tighter than 25
-# backfires - too many pairs are refused, cells fall back to a single entry, and the purple the
-# pairing existed to avoid comes back (14.7% at 20).
+# Tighter than 25 refuses too many pairs, cells fall back to a single entry, and the purple this
+# exists to avoid comes back.
 BLEND_PARTNER_HEADROOM = 30.0
 
 # Lightness below which chroma stops being worth chasing, for the shortfall term above.
 #
-# CIELab's a* and b* axes do not shrink with L*, so a near-black colour can report a large chroma
-# it is far too dark to show. T3nuxFX's navy is #020237: L* 3, chroma 36. Nothing in the palette
-# carries that chroma below Dark Slate Blue at L* 31.8, so an unweighted shortfall term spends the
-# whole lightness budget reaching for it and renders a near-black region as mid-purple - those
-# pixels came back at L* 26.3 against a source of 4.6, and 81.3% of them landed on a purple entry.
-#
-# Fading the term out below this fixes it without touching the case it was added for, since KH3's
-# blues sit at L* 13 to 22 and keep most of their weight: T3nuxFX's dark pixels go to 29.6% purple
-# at L* 11.9, and KH3's blue regions stay at 9.4%. Both images' blurred CIEDE2000 improve. Swept
-# at 10, 20, 25 and 35 - it is flat from 20 up, and 25 is the middle of that.
+# CIELab's a*/b* do not shrink with L*, so a near-black can report a chroma it is far too dark to
+# show - T3nuxFX's navy #020237 is L* 3 at chroma 36, and nothing in the palette carries that below
+# L* 31.8. An unweighted shortfall spends the whole lightness budget reaching for it and renders
+# the region mid-purple. Swept at 10, 20, 25, 35: flat from 20 up, so 25 is the middle.
 BLEND_CHROMA_VISIBLE_L = 25.0
 
 # How badly a single entry must fit before a cell is allowed to blend at all.
 #
-# {@link BLEND_GAIN} asks whether a pair beats one entry, which is nearly always true by some
-# margin, so on its own it pairs almost every cell. Pairing a cell the palette already covers well
-# is not free: the loop can then only choose between those two entries, and across a smooth
-# gradient neighbouring cells hand off between different pairs, which shows up as flat patches
-# with visible seams. On aidan's skin that took blurred CIEDE2000 from 0.92 to 1.07 and raised a
-# banding measure - excess lightness gradient over the source's - by 55%.
+# {@link BLEND_GAIN} is nearly always satisfied by some margin, so on its own it pairs almost every
+# cell. Pairing a cell the palette already covers is not free: the loop can then only choose
+# between those two entries, so neighbouring cells across a smooth gradient hand off between
+# different pairs and it bands. Requiring the single entry to be genuinely poor confines pairing to
+# actual palette holes, which is what it was for.
 #
-# Requiring the single entry to be genuinely poor first confines pairing to actual palette holes,
-# which is what it was for. 8 pairs 68k of 262k cells rather than 92k, and balances the two things
-# that pull against each other: aidan's skin recovers most of the way (1.02 and banding 0.170,
-# against 1.07/0.187 pairing everything and 0.92/0.121 pairing nothing), while T3nuxFX keeps the
-# lower purple share that pairing exists to buy (13.8%, against 16.0% at a floor of 12 and 31.2%
-# with no pairing).
-#
-# Judge this against purple across the whole image, not inside a blue-hue mask. The mask covers
-# under 6% of KH3 and optimising it sent whole-image purple the other way without showing up.
+# Judge this on whole-image purple, not inside a blue-hue mask - the mask covers under 6% of KH3
+# and optimising it sent whole-image purple the other way without showing up.
 BLEND_SINGLE_FLOOR = 8.0
 
-# Neutral partners considered for every cell, alongside the {@link BLEND_TOPK} cost-ranked pairs.
+# Neutral partners considered per cell, alongside the {@link BLEND_TOPK} cost-ranked pairs.
 #
-# A muted colour is best rendered as its correct-hue saturated entry mixed with a NEUTRAL - blue
-# plus grey - but the cost ranking rarely surfaces that pair: for a muddy navy the six cheapest
-# entries are all chromatic, several of them violets, and CIEDE2000 scores a violet-tinted mix
-# level with a correct-hue one because it underweights hue. So each cell also considers pairing
-# every top-{@link BLEND_TOPK} entry with its BLEND_NEUTRAL_PARTNERS nearest near-neutral entries
-# by lightness (palette chroma below BLEND_NEUTRAL_CHROMA), scored identically.
-#
-# Measured on T3nuxFX: Dark Slate Blue's share of the navy falls 28.6% to 8.2%, replaced by
-# Black and Dark Blue; navy blurred CIEDE2000 improves ~1.4 at every radius and the whole image
-# 3.28 to 2.70, with the five regression images and the WindowsXP sky unchanged to noise. A
-# muted-cell hue penalty was swept as the alternative and failed - dH between a violet mix and a
-# correct mix is small, so the penalty mostly UNPAIRED good pairs (KH3 +0.31 to +0.64, shadow
-# +0.25 to +0.95) while barely moving the violet share.
+# A muted colour is best rendered as its correct-hue entry mixed with a neutral, but cost ranking
+# rarely surfaces that pair: for a muddy navy the six cheapest entries are all chromatic, several
+# violet, and CIEDE2000 rates a violet-tinted mix level with a correct-hue one. So each cell also
+# pairs every top-{@link BLEND_TOPK} entry with its nearest near-neutral entries by lightness
+# (palette chroma below BLEND_NEUTRAL_CHROMA), scored identically. A muted-cell hue penalty was
+# tried instead and failed - dH between the two mixes is too small, so it mostly unpaired good
+# pairs while barely moving the violet share.
 BLEND_NEUTRAL_PARTNERS = 3
 BLEND_NEUTRAL_CHROMA = 16.0
 
 # What a blue or near-neutral cell pays for reaching a violet-ward entry, in the dither tables.
 #
-# CIEDE2000 picks Dark Slate Blue (hue 300, chroma 41.8) for a navy around hue 288 because it is
-# nearly exact on lightness and chroma and only ~12 degrees off on hue - and that hue error is
-# exactly what reads as indigo. The same entry also collects near-neutral dark pixels, whose
-# nominal hue means nothing at chroma 10 but whose cost is dominated by lightness. Measured on
-# KH3: 10.3% of the image landed on the violet family, 86% of that Dark Slate Blue, and 56% of
-# those pixels came from sources at chroma 20 or below.
+# CIEDE2000 picks Dark Slate Blue (hue 300) for a navy around hue 288 because it is near-exact on
+# lightness and chroma and only ~12 degrees off on hue - and that hue error is what reads as
+# indigo. The same entry also collects near-neutral darks, whose nominal hue means nothing at
+# chroma 10. So a blue-hued cell with real chroma, or a near-neutral one at any hue, pays to cross
+# the boundary, ramping with distance past it; entries below VIOLET_MIN_CHROMA are exempt so Dark
+# Slate and Slate - the greys this steers work toward - are never touched.
 #
-# So a cell that is blue-hued with real chroma, or near-neutral at any hue, pays to cross the
-# blue-to-violet boundary; the penalty ramps with how far past the boundary an entry sits, and
-# ignores entries below VIOLET_MIN_CHROMA so Dark Slate (hue 265, chroma 5.8) and Slate (280,
-# 14.3) - the greys this is trying to send work toward - are never touched. Error then goes into
-# chroma and lightness instead of hue, which is the trade a person makes looking at it.
-#
-# Swept 0 to 40, saturating at 20. Nothing is traded: KH3's violet share falls 10.3% to 7.3% and
-# its blurred CIEDE2000 IMPROVES 1.62 to 1.52, WindowsXP 26.9% to 23.0% at 3.62 to 3.48,
-# T3nuxFX 9.5% to 7.1%, and five more sample images improve. In KH3's dark scene the entry mix
-# shifts Dark Slate Blue 10% to 6% and Dark Slate 10% to 14% - a grey where a violet was.
-#
-# This lives in the two dither tables only, never in the flat path's cost, so pixel art is
-# byte-identical by construction. Genuinely violet sources are unaffected: #704b96 and #aa38b9
-# render violet-family at the same rate as before, and every violet entry maps to itself.
+# Swept 0 to 40, saturating at 20, with nothing traded: violet share and blurred CIEDE2000 both
+# improve across the sample images. Dither tables only, never the flat path's cost, so pixel art is
+# byte-identical by construction and genuinely violet sources are unaffected.
 VIOLET_PENALTY = 20.0
 VIOLET_HUE_LO, VIOLET_HUE_HI = 296.0, 350.0
 VIOLET_MIN_CHROMA = 20.0
@@ -344,16 +214,11 @@ def _violet_bias(cell_lab: np.ndarray, palette: "Palette") -> NDArray[np.float64
 
 # Chroma above which a cell is left to plain diffusion instead of being paired.
 #
-# Pairing restricts the loop to two entries, and where a cell is more saturated than anything in
-# the palette the only pair that reaches its chroma is a blue with a violet - so the region comes
-# out as a near-binary alternation, about 45% of it a vivid violet, which reads as purple however
-# finely it is dithered. Unpaired, the diffusion spreads the same colour across more entries and
-# uses noticeably less of the violet.
-#
-# WindowsXP's sky is the case: chroma 83, against a most-saturated blue of 48.6. Above this
-# ceiling those three sky images drop from 12.6% to 9.2% loud-violet pixels and their blurred
-# error improves, while the eleven other dithered images are unchanged (1.77 to 1.78). Lower than
-# 70 starts refusing pairs that were doing real work and the others degrade.
+# Where a cell is more saturated than anything in the palette, the only pair reaching its chroma is
+# a blue with a violet, so the region alternates near-binary and reads purple however finely it is
+# dithered. Unpaired, diffusion spreads it across more entries and uses less of the violet.
+# WindowsXP's sky is the case: chroma 83 against a most-saturated blue of 48.6. Below 70 this
+# starts refusing pairs that were doing real work.
 BLEND_CHROMA_CEILING = 70.0
 
 # Above this many distinct colours, distinctness is meaningless (the palette is saturated) and
@@ -477,9 +342,8 @@ def delta_e2000_pairwise(lab_a: LabLike, lab_b: LabLike) -> NDArray[np.float64]:
     """
     CIEDE2000 between matching rows of two equally long arrays.
 
-    Use this whenever colours are already paired up. Calling {@link delta_e2000} row by row in a
-    Python loop instead is the mistake that made the previous implementation slow enough to need
-    multiprocessing.
+    Use this whenever colours are already paired up, rather than calling {@link delta_e2000} row by
+    row in a Python loop.
 
     Args:
       lab_a: CIELab array [N,3]
@@ -556,14 +420,10 @@ def assign_distinct(
     """
     Match colours while trying to keep distinct sources on distinct palette entries.
 
-    Plain nearest-match collapses colours: two source tones close to the same palette entry both
-    take it, and a shading step that was visible in the source disappears. Across the sample
-    sprites that cost about one colour per image against the previous implementation.
-
-    Sources are handled most-used first, so a large flat region keeps its best match and smaller
-    details are the ones nudged aside. How far a colour may be nudged scales with how far it sits
-    from the colour already holding the entry, so genuinely separate tones are worth moving for
-    and near-identical ones are left to share. See {@link DISTINCTNESS_FRACTION}.
+    Plain nearest-match collapses shading: two source tones close to the same entry both take it
+    and a visible step disappears. Sources are handled most-used first, so a large flat region
+    keeps its best match. How far a colour may be nudged scales with its distance from the colour
+    already holding the entry - see {@link DISTINCTNESS_FRACTION}.
 
     Args:
       src_cielab: CIELab array [U,3] of distinct source colours
@@ -582,12 +442,10 @@ def assign_distinct(
     ranked = cost.argsort(axis=1)
     order = np.argsort(-np.asarray(counts).reshape(-1), kind="stable")
 
-    # An entry's holder is assigned once and never reassigned, so for nearly every source the
-    # colour it will contest against is known before the loop starts: the first source in `order`
-    # whose best match is that entry. Batch those gaps in one call, because measured per
-    # collision they were 66% of this function's runtime (2,397 calls, 236ms of 356ms on amgus).
-    # The exception is an entry claimed by a source that *moved* onto it rather than matching it,
-    # which the loop falls back to measuring directly.
+    # An entry's holder is never reassigned, so for nearly every source the colour it will contest
+    # against is known before the loop starts: the first source in `order` whose best match is that
+    # entry. Batching those gaps matters - measured per collision they were 66% of this function's
+    # runtime. The exception is an entry claimed by a source that *moved* onto it.
     leader: dict[int, int] = {}
     for i in order:
         entry = int(best[i])
@@ -613,17 +471,12 @@ def assign_distinct(
         else:
             pending.append(i)
 
-    # Which colour moves matters more than which one arrives first. A free entry near a
-    # contested one is scarce, and serving colliders in arrival order hands it to whichever
-    # happened to be largest: on wild robot an 11,100px source was exiled 4.0 CIEDE2000 onto
-    # Dark Gray to leave Dark Slate with a source that fits it 6.3 worse, when a 1,300px source
-    # could have vacated the same entry for 1.3. Moving the cheapest first costs 1,691 px-dE
-    # against 44,389 for the same one extra colour kept.
-    #
-    # Priced by pixels times the CIEDE2000 given up, so a large region is only exiled when
-    # nothing smaller can free the entry. Lazily reheaped: a source's price only changes when
-    # the entry it was aiming at gets taken, so a stale head is re-priced and pushed back
-    # rather than the whole queue being rebuilt.
+    # Which colour moves matters more than which arrives first. A free entry near a contested one
+    # is scarce, and serving colliders in arrival order hands it to whichever happened to be
+    # largest. Priced by pixels times the CIEDE2000 given up, so a large region is only exiled when
+    # nothing smaller can free the entry - on wild robot that costs 1,691 px-dE against 44,389 for
+    # the same one extra colour kept. Lazily reheaped: a source's price only changes when the entry
+    # it was aiming at gets taken, so a stale head is re-priced rather than the queue rebuilt.
     weights = np.asarray(counts, dtype=np.float64).reshape(-1)
     queue: list[tuple[float, int, int]] = []
     for i in pending:
@@ -674,9 +527,8 @@ def nearest_indices(src_cielab: LabLike, palette: "Palette") -> NDArray[np.int32
     """
     Pick the closest palette entry for each source colour.
 
-    CIEDE2000 plus the {@link CHROMA_RESTRAINT} term. Takes CIELab rather than RGB so callers
-    reach it without a lossy round trip: the undithered path converts unique colours straight
-    from sRGB, the table builder converts its grid from OKLab.
+    CIEDE2000 plus the {@link CHROMA_RESTRAINT} term. Takes CIELab rather than RGB so callers reach
+    it without a lossy round trip.
 
     Args:
       src_cielab: CIELab array [N,3]
@@ -703,8 +555,8 @@ def _cache_path(palette: "Palette", kind: str = "lut") -> Path:
     """
     Cache filename for one of a palette's tables, keyed by its colours and the grid geometry.
 
-    Every constant that changes a table's contents is in the key, so a tuning change produces a
-    new filename rather than silently reusing a stale table.
+    Every constant that changes a table's contents is in the key, so a tuning change produces a new
+    filename rather than silently reusing a stale table.
 
     Args:
       palette: the {@link Palette} the table is for
@@ -729,16 +581,11 @@ def build_lut(palette: "Palette") -> NDArray[np.int32]:
     """
     Build (or load) the OKLab-indexed nearest-palette-colour table.
 
-    Every cell centre converts OKLab > CIELab and scores with CIEDE2000, so both paths use the
-    same metric. They agree to within one grid cell, not exactly: a lookup rounds to the nearest
-    cell centre, and a colour sitting near a cell boundary can round to a neighbour whose winner
-    differs. Measured over 200k random sRGB colours the two disagree on about 6% of them, and
-    where they do the chosen entry is a mean 0.5 CIEDE2000 worse than the exact match. Cells
-    outside the sRGB gamut resolve to the nearest in-gamut match, which is what a clamped
-    diffusion error should land on.
-
-    Building costs a few seconds, so the result is cached to disk per palette. A corrupt or
-    unreadable cache file is rebuilt rather than raising.
+    Every cell centre converts OKLab > CIELab and scores with CIEDE2000, so both paths use the same
+    metric - but they agree only to within one grid cell, since a colour near a cell boundary can
+    round to a neighbour whose winner differs (about 6% of random sRGB colours, a mean 0.5 CIEDE2000
+    worse). Out-of-gamut cells resolve to the nearest in-gamut match, which is where a clamped
+    diffusion error should land. Cached to disk per palette; a corrupt file is rebuilt, not raised.
 
     Args:
       palette: the {@link Palette} to build for
@@ -777,17 +624,13 @@ def build_pair_lut(palette: "Palette") -> NDArray[np.int32]:
     Build (or load) the per-cell blend pair that beats matching a single entry.
 
     For each grid cell this solves, over the {@link BLEND_TOPK} cheapest entries, which pair and
-    what mixing ratio lands closest to the cell - and stores BOTH. An earlier version stored
-    only the pair and trusted error diffusion to rediscover the ratio; in deep palette holes it
-    never does, because {@link palette_map.dither.ERROR_CLAMP} truncates the correction and the
-    rendered average lands several L* too light. Measured on T3nuxFX's navy region: +4.6 L*
-    against the source with the rediscovered ratio, +1.9 for the old build that sampled a solved
-    ratio directly. Rendering the stored ratio by ordered threshold (see the paired branch in
-    map_dithered) restores the solved average by construction.
+    what mixing ratio lands closest - and stores BOTH. Storing only the pair and trusting diffusion
+    to rediscover the ratio fails in deep palette holes, where
+    {@link palette_map.dither.ERROR_CLAMP} truncates the correction and the rendered average lands
+    several L* too light; the paired branch in map_dithered renders the stored ratio instead.
 
-    The optimal ratio is solved in OKLab, the space the loop accumulates error in and the one
-    that behaves sensibly under blending, then scored in CIELab with CIEDE2000 like every other
-    comparison here.
+    The ratio is solved in OKLab, which behaves sensibly under blending, then scored in CIELab with
+    CIEDE2000 like every other comparison here.
 
     Args:
       palette: the {@link Palette} to build for
@@ -861,9 +704,8 @@ def build_pair_lut(palette: "Palette") -> NDArray[np.int32]:
                 1.0,
             )
             mixed_lab = oklab_to_cielab(b_ok + ratio[:, None] * span)
-            # Chroma the blend gives up against the cell. Scored here rather than left to
-            # CIEDE2000, which weights it too lightly to stop a pair greying a saturated
-            # region out - see {@link BLEND_CHROMA_KEEP}.
+            # Chroma the blend gives up against the cell. CIEDE2000 weights this too lightly to
+            # stop a pair greying a saturated region out - see {@link BLEND_CHROMA_KEEP}.
             shortfall = np.maximum(
                 0.0,
                 cell_chroma - np.hypot(mixed_lab[:, 1], mixed_lab[:, 2]).astype(np.float64),
@@ -877,9 +719,8 @@ def build_pair_lut(palette: "Palette") -> NDArray[np.int32]:
                 + ratio * bias[rows, a_idx]
                 + (1.0 - ratio) * bias[rows, b_idx]
             )
-            # Refuse a partner far more chromatic than the cell, however good the average
-            # looks - see {@link BLEND_PARTNER_HEADROOM}. A pair of an entry with itself is
-            # no blend at all.
+            # Refuse a partner far more chromatic than the cell, however good the average looks -
+            # see {@link BLEND_PARTNER_HEADROOM}. An entry paired with itself is no blend.
             invalid = (
                 np.maximum(pal_chroma[a_idx], pal_chroma[b_idx])
                 > cell_chroma + BLEND_PARTNER_HEADROOM
@@ -920,8 +761,7 @@ def _store_lut(path: Path, lut: NDArray[np.int32]) -> None:
     Write a table to the cache without exposing a partial file.
 
     np.save is not atomic, and folder mode runs several images at once, so two workers can write
-    the same path together and leave a torn file behind. Writing to a per-process temporary name
-    and renaming makes the swap atomic, since os.replace is atomic within a filesystem.
+    the same path together and leave a torn file. os.replace is atomic within a filesystem.
 
     Args:
       path: final cache path
@@ -934,9 +774,6 @@ def _store_lut(path: Path, lut: NDArray[np.int32]) -> None:
         os.replace(temp, path)
     except OSError:
         pass  # a read-only install still works, just without the cache
-
-
-
 
 
 __all__ = [

@@ -213,15 +213,10 @@ def test_near_black_regions_stay_dark_and_quiet(palette):
     """
     A near-black saturated region must not come back as loud violet speckle.
 
-    CIELab chroma does not shrink with lightness, so a pixel like #0a0f4f reports chroma the eye
-    cannot see at L* 8. The palette's only entries at that hue are vivid violets around L* 32,
-    and an unguarded loop renders the region as Black plus Indigo speckle that gets LOUDER as
-    the source gets darker. The dark-source handling in map_dithered (source chroma fade plus
-    the dark entry penalty) bounds the loudness, and ordered ratio rendering of paired cells
-    sets the level: the patch renders at the solved mix (measured 14.6% loud entries, mean L*
-    18.0) rather than the unguarded 23.5% speckle or the old crush toward Black. The bounds sit
-    just above the measured values; approaching the unguarded figures again is the failure this
-    test exists to catch.
+    CIELab chroma does not shrink with lightness, so #0a0f4f reports chroma the eye cannot see at
+    L* 8, and the palette's only entries at that hue are vivid violets around L* 32. The bounds sit
+    just above what the dark-source handling and ordered ratio rendering measure (14.6% loud
+    entries, mean L* 18.0); drifting back toward the unguarded 23.5% is what this catches.
     """
     from palette_map.colour import srgb_to_cielab
     from palette_map.dither import map_dithered
